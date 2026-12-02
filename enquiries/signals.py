@@ -7,7 +7,7 @@ import logging
 from django.db.models.signals import post_save, pre_delete, pre_save
 from django.dispatch import receiver
 
-from .models import CrmLead
+from .models import CrmLead, KidsEnquiry
 
 logger = logging.getLogger(__name__)
 
@@ -34,14 +34,15 @@ def send_meta_capi_on_crm_stage_change(sender, instance: CrmLead, created: bool,
     try:
         from .meta_capi import (
             event_name_for_status,
-            meta_leadgen_id_from_lead,
+            is_capi_eligible_lead,
             schedule_crm_stage_event,
         )
 
-        if not meta_leadgen_id_from_lead(instance):
+        if not is_capi_eligible_lead(instance):
             return
         if created:
             # New Instant Form → always send Lead so Meta can match coverage.
+            # (Landing-page leads skip this; the thank-you page Pixel sends Lead.)
             schedule_crm_stage_event(instance, event_name="Lead")
             return
         prev = getattr(instance, "_meta_capi_prev_status", None)
@@ -53,6 +54,40 @@ def send_meta_capi_on_crm_stage_change(sender, instance: CrmLead, created: bool,
             "Failed to schedule Meta CAPI event for CRM lead id=%s",
             getattr(instance, "pk", None),
         )
+
+
+@receiver(pre_save, sender=KidsEnquiry)
+def capture_admission_landing_status_before_save(sender, instance: KidsEnquiry, **kwargs) -> None:
+    """Remember previous raw_payload.crm_status so CAPI only fires on real stage changes."""
+    instance._meta_capi_prev_status = None  # type: ignore[attr-defined]
+    if not instance.pk:
+        return
+    try:
+        prev_payload = sender.objects.filter(pk=instance.pk).values_list("raw_payload", flat=True).first()
+        if isinstance(prev_payload, dict):
+            instance._meta_capi_prev_status = (  # type: ignore[attr-defined]
+                str(prev_payload.get("crm_status") or "").strip() or "untouched"
+            )
+    except Exception:
+        instance._meta_capi_prev_status = None  # type: ignore[attr-defined]
+
+
+@receiver(post_save, sender=KidsEnquiry)
+def send_meta_capi_on_admission_stage_change(
+    sender, instance: KidsEnquiry, created: bool, raw: bool = False, **kwargs
+) -> None:
+    """Admission landing leads → admission Pixel dataset on qualified stage change."""
+    if raw or created:
+        return
+    try:
+        from .meta_capi import admission_landing_status, schedule_admission_landing_stage_event
+
+        prev = getattr(instance, "_meta_capi_prev_status", None)
+        if prev is None or prev == admission_landing_status(instance):
+            return
+        schedule_admission_landing_stage_event(instance)
+    except Exception:
+        logger.exception("Failed to schedule Meta CAPI event for kids_enquiry id=%s", getattr(instance, "pk", None))
 
 
 @receiver(pre_delete, sender=CrmLead)

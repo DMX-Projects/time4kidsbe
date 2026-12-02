@@ -3,6 +3,7 @@
 from django.core.management.base import BaseCommand, CommandError
 
 from enquiries.meta_capi import (
+    LANDING_PAGE_SOURCES,
     build_crm_event,
     event_name_for_status,
     meta_capi_dataset_id,
@@ -75,11 +76,13 @@ class Command(BaseCommand):
             return
 
         if options["backfill"]:
-            qs = (
-                CrmLead.objects.filter(raw_payload__meta_leadgen_id__isnull=False)
-                .exclude(raw_payload__meta_leadgen_id="")
-                .order_by("-id")[: max(1, int(options["limit"] or 50))]
-            )
+            from django.db.models import Q
+
+            instant_form_q = Q(raw_payload__meta_leadgen_id__isnull=False) & ~Q(raw_payload__meta_leadgen_id="")
+            landing_page_q = Q(source__in=list(LANDING_PAGE_SOURCES)) & ~Q(landing_page_url="")
+            qs = CrmLead.objects.filter(instant_form_q | landing_page_q).order_by("-id")[
+                : max(1, int(options["limit"] or 50))
+            ]
             sent = skipped = failed = 0
             for lead in qs:
                 result = self._send_one(lead, test_code=test_code, dry_run=options["dry_run"], quiet=True)

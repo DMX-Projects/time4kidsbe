@@ -969,7 +969,80 @@ class MetaCapiPayloadTests(SimpleTestCase):
         lead = SimpleNamespace(pk=1, status="untouched", raw_payload={})
         result = send_crm_stage_event(lead)
         self.assertTrue(result.get("skipped"))
-        self.assertEqual(result.get("reason"), "not_meta_instant_form")
+        self.assertEqual(result.get("reason"), "not_meta_or_landing_page_lead")
+
+    @override_settings(META_CAPI_ACCESS_TOKEN="test-token", META_CAPI_DATASET_ID="1502626011898766")
+    def test_landing_page_lead_skips_initial_lead_but_sends_qualified_stage(self):
+        lp_url = "https://www.timekidspreschools.in/Timekids-meta-TKKTAM/?utm_source=bcwebwise_meta&fbclid=ABC123"
+        new_lead = SimpleNamespace(
+            pk=7, status="untouched", source="july_meta", landing_page_url=lp_url, raw_payload={}
+        )
+        result = send_crm_stage_event(new_lead, event_name="Lead")
+        self.assertTrue(result.get("skipped"))
+        self.assertEqual(result.get("reason"), "not_qualified_status")
+
+        for status in ("not_answering_calls", "not_answering", "not_interested", "wrong_enquiry"):
+            lead = SimpleNamespace(pk=7, status=status, source="july_lp", landing_page_url=lp_url, raw_payload={})
+            self.assertEqual(send_crm_stage_event(lead).get("reason"), "not_qualified_status")
+
+        qualified = SimpleNamespace(
+            pk=7,
+            status="visited_school",
+            source="july_lp",
+            landing_page_url=lp_url,
+            full_name="Anita Rao",
+            email="anita@example.com",
+            mobile="9876543210",
+            city="Hyderabad",
+            state="Telangana",
+            created_at=None,
+            raw_payload={},
+        )
+        with patch("enquiries.meta_capi.post_crm_events", return_value={"ok": True, "response": {}}) as post:
+            result = send_crm_stage_event(qualified)
+        self.assertTrue(result.get("ok"))
+        event = post.call_args.args[0][0]
+        self.assertEqual(event["event_name"], "Visited the school")
+        self.assertNotIn("lead_id", event["user_data"])
+        self.assertTrue(event["user_data"]["fbc"].endswith(".ABC123"))
+        self.assertEqual(event["user_data"]["ph"], [hash_sha256("919876543210")])
+
+    @override_settings(META_CAPI_ACCESS_TOKEN="test-token", META_CAPI_DATASET_ID="1502626011898766")
+    def test_admission_landing_skips_non_admission_rows(self):
+        from enquiries.meta_capi import send_admission_landing_stage_event
+
+        row = SimpleNamespace(pk=5, enquiry_type="Franchise Enquiry", raw_payload={"crm_status": "follow_up"})
+        self.assertEqual(send_admission_landing_stage_event(row).get("reason"), "not_admission_landing_lead")
+
+    @override_settings(META_CAPI_ACCESS_TOKEN="test-token", META_CAPI_DATASET_ID="1502626011898766")
+    def test_admission_landing_sends_qualified_stage_to_admission_dataset(self):
+        from enquiries.meta_capi import send_admission_landing_stage_event
+
+        def row(status):
+            return SimpleNamespace(
+                pk=5,
+                name="Priya Shah",
+                email="priya@example.com",
+                mobileno="9876543210",
+                mobile="",
+                city="Pune",
+                state="Maharashtra",
+                enquiry_type="Admission Enquiry",
+                created_date=None,
+                raw_payload={"crm_status": status},
+            )
+
+        for status in ("untouched", "not_answering", "not_interested", "wrong_enquiry"):
+            self.assertEqual(send_admission_landing_stage_event(row(status)).get("reason"), "not_qualified_status")
+
+        with patch("enquiries.meta_capi.post_crm_events", return_value={"ok": True, "response": {}}) as post:
+            result = send_admission_landing_stage_event(row("visited_school"))
+        self.assertTrue(result.get("ok"))
+        event = post.call_args.args[0][0]
+        self.assertEqual(event["event_name"], "Visited the school")
+        self.assertEqual(post.call_args.kwargs["dataset_id"], "1502626011898766")
+        self.assertEqual(post.call_args.kwargs["access_token"], "test-token")
+        self.assertEqual(event["user_data"]["ph"], [hash_sha256("919876543210")])
 
     def test_leadgen_id_reader(self):
         lead = SimpleNamespace(raw_payload={"meta_leadgen_id": " 9988776655443322 "})
@@ -980,6 +1053,10 @@ class MetaCapiPayloadTests(SimpleTestCase):
         self.assertFalse(is_qualified_capi_status("not_answering_calls"))
         self.assertFalse(is_qualified_capi_status("not_interested"))
         self.assertFalse(is_qualified_capi_status("wrong_enquiry"))
+        self.assertFalse(is_qualified_capi_status("not_answering"))
+        self.assertTrue(is_qualified_capi_status("interested"))
+        self.assertTrue(is_qualified_capi_status("visited_school"))
+        self.assertTrue(is_qualified_capi_status("converted_admission"))
         self.assertTrue(is_qualified_capi_status("follow_up"))
         self.assertTrue(is_qualified_capi_status("hot"))
         self.assertTrue(is_qualified_capi_status("converted_agreement_signed"))
