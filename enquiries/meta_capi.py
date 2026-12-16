@@ -229,6 +229,49 @@ def _fbclid_from_lead(lead: Any) -> str:
         return ""
 
 
+_FBP_RE = re.compile(r"^fb\.\d\.\d+\.\d+$")
+_FBC_RE = re.compile(r"^fb\.\d\.\d+\.\S+$")
+
+
+def _client_ip_from_request(request: Any) -> str:
+    meta = getattr(request, "META", {}) or {}
+    forwarded = str(meta.get("HTTP_X_FORWARDED_FOR") or "").split(",")[0].strip()
+    for candidate in (forwarded, meta.get("HTTP_X_REAL_IP"), meta.get("REMOTE_ADDR")):
+        value = str(candidate or "").strip()
+        if value and value not in ("127.0.0.1", "::1"):
+            return value[:64]
+    return ""
+
+
+def meta_match_fields_from_request(request: Any, data: dict | None = None) -> dict[str, str]:
+    """
+    Website match keys for Conversions API (stored in CrmLead.raw_payload).
+
+    ``fbp`` / ``fbc`` come from the form body (landing form.js reads the Pixel
+    cookies) or the same-origin request cookies; IP and user agent from headers.
+    """
+    data = data or {}
+    cookies = getattr(request, "COOKIES", {}) or {}
+    out: dict[str, str] = {}
+
+    for key, cookie, pattern, limit in (("fbp", "_fbp", _FBP_RE, 255), ("fbc", "_fbc", _FBC_RE, 500)):
+        # Invalid values are blanked so a bad body value never reaches Meta.
+        out[key] = ""
+        for candidate in (data.get(key), cookies.get(cookie)):
+            value = str(candidate or "").strip()
+            if pattern.match(value):
+                out[key] = value[:limit]
+                break
+
+    ip = _client_ip_from_request(request)
+    if ip:
+        out["client_ip_address"] = ip
+    ua = str((getattr(request, "META", {}) or {}).get("HTTP_USER_AGENT") or "").strip()
+    if ua:
+        out["client_user_agent"] = ua[:500]
+    return out
+
+
 def _fbc_value(fbclid: str, event_time: int) -> str:
     raw = str(fbclid or "").strip()
     if not raw:
@@ -312,6 +355,15 @@ def build_user_data(lead: Any, *, event_time: int) -> dict[str, Any]:
         pin = re.sub(r"\D", "", str(payload.get("meta_post_code") or ""))
         if len(pin) >= 5:
             user_data["zp"] = [hash_sha256(pin)]
+
+        # Website landing-page leads: browser id + IP / UA (sent unhashed, per Meta spec).
+        fbp = str(payload.get("fbp") or "").strip()
+        if fbp:
+            user_data["fbp"] = fbp
+        for key in ("client_ip_address", "client_user_agent"):
+            value = str(payload.get(key) or "").strip()
+            if value:
+                user_data[key] = value
 
     return user_data
 
