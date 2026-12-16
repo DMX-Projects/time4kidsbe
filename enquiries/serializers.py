@@ -326,6 +326,15 @@ class CrmLeadSerializer(serializers.ModelSerializer):
         raw = {}
         if request is not None:
             raw = dict(getattr(request, "data", {}) or {})
+            # Meta browser ids + client IP / user agent so CRM stage events sent
+            # via Conversions API match the website Pixel "Lead" (landing pages).
+            # Never blocks lead creation: on any error the lead saves as before.
+            try:
+                from .meta_capi import meta_match_fields_from_request
+
+                raw.update(meta_match_fields_from_request(request, raw))
+            except Exception:
+                pass
             validated_data["raw_payload"] = raw
 
         # Persist UTM params from the ad URL (Source / Medium / Campaign / Content / Term).
